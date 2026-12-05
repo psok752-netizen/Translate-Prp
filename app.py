@@ -8,7 +8,6 @@ import subprocess
 
 import gradio as gr
 from groq import Groq
-import google.generativeai as genai
 import edge_tts
 
 
@@ -17,14 +16,6 @@ def get_groq_client():
     if not api_key:
         raise RuntimeError("សូមកំណត់ GROQ_API_KEY នៅក្នុង Environment Variables របស់ Render")
     return Groq(api_key=api_key)
-
-
-def get_gemini_model():
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅក្នុង Environment Variables របស់ Render")
-    genai.configure(api_key=api_key)
-    return genai.GenerativeModel("gemini-3.8-flash")
 
 
 def format_srt_time(seconds):
@@ -62,33 +53,54 @@ def parse_srt_text(srt_content):
     return segments
 
 
-def translate_in_batches(segments_data, batch_size=30):
-    model = get_gemini_model()
+def translate_in_batches(segments_data, batch_size=80):
+    client = get_groq_client()
     translated_all = []
 
     for i in range(0, len(segments_data), batch_size):
         batch = segments_data[i:i + batch_size]
-        prompt = f"""ចូរបកប្រែអត្ថបទក្នុង JSON ខាងក្រោមទៅជាភាសាខ្មែរសម្រាប់ការបញ្ចូលសម្លេងវីដេអូ (Dubbing).
-លក្ខខណ្ឌ:
+        prompt = f"""ចូរបកប្រែអត្ថបទក្នុង JSON ខាងក្រោមទៅជាភាសាខ្មែរសម្រាប់ការបញ្ចូលសម្លេងវីដេអូ (Dubbing)។
+លក្ខខណ្ឌ៖
 - បកប្រែឱ្យមានន័យធម្មជាតិ ខ្លីល្មមតាមចង្វាក់និយាយ។
 - បន្ថែម key ឈ្មោះ "khmer_text" ទៅក្នុង object នីមួយៗ។
-- ឆ្លើយតបជា JSON Array សុទ្ធសាធ (កុំដាក់ ```json ឬពាក្យពន្យល់ផ្សេងៗ)។
+- ឆ្លើយតបជា JSON Object ដែលមាន key ឈ្មោះ "items" ផ្ទុក Array នៃលទ្ធផល។
 
 ទិន្នន័យដើម:
 {json.dumps(batch, ensure_ascii=False)}"""
 
-        response = model.generate_content(prompt)
-        cleaned_json = response.text.strip()
-        if cleaned_json.startswith("```json"):
-            cleaned_json = cleaned_json[len("```json"):].strip()
-        if cleaned_json.startswith("```"):
-            cleaned_json = cleaned_json[3:].strip()
-        if cleaned_json.endswith("```"):
-            cleaned_json = cleaned_json[:-3].strip()
+        completion = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a professional video dubbing translator into Khmer. "
+                        "Always respond in valid JSON format."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.3,
+            response_format={"type": "json_object"},
+        )
 
-        translated_batch = json.loads(cleaned_json)
+        response_text = completion.choices[0].message.content
+        if not response_text:
+            raise ValueError("Groq បានត្រឡប់លទ្ធផលបកប្រែទទេ")
+        result_obj = json.loads(response_text)
+        translated_batch = result_obj.get("items")
+        if not isinstance(translated_batch, list):
+            raise ValueError("លទ្ធផល JSON ពី Groq មិនមាន items ជា Array ទេ")
         if len(translated_batch) != len(batch):
-            raise ValueError("Gemini មិនបានបកប្រែគ្រប់ឃ្លានៅក្នុង batch នេះទេ")
+            raise ValueError(
+                f"ការបកប្រែមិនគ្រប់ឃ្លា "
+                f"({len(translated_batch)}/{len(batch)})"
+            )
+        if any(
+            not isinstance(item, dict) or not isinstance(item.get("khmer_text"), str)
+            for item in translated_batch
+        ):
+            raise ValueError("លទ្ធផលបកប្រែខ្វះ khmer_text នៅក្នុងឃ្លាមួយចំនួន")
         translated_all.extend(translated_batch)
 
     return translated_all
@@ -144,7 +156,7 @@ def step1_transcribe_and_translate(video_path):
             for i, s in enumerate(transcription.segments)
         ]
 
-        translated_segments = translate_in_batches(segments_data, batch_size=35)
+        translated_segments = translate_in_batches(segments_data, batch_size=80)
 
         srt_lines = []
         for i, seg in enumerate(translated_segments):
