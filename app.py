@@ -69,7 +69,7 @@ def translate_in_batches(segments_data, batch_size=80):
 {json.dumps(batch, ensure_ascii=False)}"""
 
         completion = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             messages=[
                 {
                     "role": "system",
