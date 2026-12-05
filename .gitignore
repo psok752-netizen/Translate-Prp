@@ -1,0 +1,6 @@
+__pycache____pycache__/
+*.py[cod]
+.env
+outputs/
+temp_*/
+render_*/
