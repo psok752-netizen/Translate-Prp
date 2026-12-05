@@ -56,14 +56,40 @@ def parse_srt_text(srt_content):
 def translate_in_batches(segments_data, batch_size=80):
     client = get_groq_client()
     translated_all = []
+    response_schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "khmer_translations",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "integer"},
+                                "khmer_text": {"type": "string"},
+                            },
+                            "required": ["id", "khmer_text"],
+                            "additionalProperties": False,
+                        },
+                    }
+                },
+                "required": ["items"],
+                "additionalProperties": False,
+            },
+        },
+    }
 
     for i in range(0, len(segments_data), batch_size):
         batch = segments_data[i:i + batch_size]
         prompt = f"""ចូរបកប្រែអត្ថបទក្នុង JSON ខាងក្រោមទៅជាភាសាខ្មែរសម្រាប់ការបញ្ចូលសម្លេងវីដេអូ (Dubbing)។
 លក្ខខណ្ឌ៖
 - បកប្រែឱ្យមានន័យធម្មជាតិ ខ្លីល្មមតាមចង្វាក់និយាយ។
-- បន្ថែម key ឈ្មោះ "khmer_text" ទៅក្នុង object នីមួយៗ។
-- ឆ្លើយតបជា JSON Object ដែលមាន key ឈ្មោះ "items" ផ្ទុក Array នៃលទ្ធផល។
+- រក្សា id និងលំដាប់ឃ្លាឱ្យដូចទិន្នន័យដើម។
+- ឆ្លើយតបជា JSON Object ដែលមាន key "items"។ ក្នុង item នីមួយៗមានតែ id និង khmer_text។
 
 ទិន្នន័យដើម:
 {json.dumps(batch, ensure_ascii=False)}"""
@@ -81,7 +107,7 @@ def translate_in_batches(segments_data, batch_size=80):
                 {"role": "user", "content": prompt},
             ],
             temperature=0.3,
-            response_format={"type": "json_object"},
+            response_format=response_schema,
         )
 
         response_text = completion.choices[0].message.content
@@ -96,12 +122,12 @@ def translate_in_batches(segments_data, batch_size=80):
                 f"ការបកប្រែមិនគ្រប់ឃ្លា "
                 f"({len(translated_batch)}/{len(batch)})"
             )
-        if any(
-            not isinstance(item, dict) or not isinstance(item.get("khmer_text"), str)
-            for item in translated_batch
-        ):
-            raise ValueError("លទ្ធផលបកប្រែខ្វះ khmer_text នៅក្នុងឃ្លាមួយចំនួន")
-        translated_all.extend(translated_batch)
+        for source, translation in zip(batch, translated_batch):
+            if translation["id"] != source["id"]:
+                raise ValueError("លំដាប់ id ក្នុងលទ្ធផលបកប្រែមិនត្រូវនឹងទិន្នន័យដើម")
+            translated_all.append(
+                {**source, "khmer_text": translation["khmer_text"]}
+            )
 
     return translated_all
 
