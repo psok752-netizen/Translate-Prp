@@ -13,11 +13,19 @@ import edge_tts
 from pydub import AudioSegment
 
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+def get_groq_client():
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("សូមកំណត់ GROQ_API_KEY នៅក្នុង Environment Variables របស់ Render")
+    return Groq(api_key=api_key)
 
-groq_client = Groq(api_key=GROQ_API_KEY)
-genai.configure(api_key=GEMINI_API_KEY)
+
+def get_gemini_model():
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅក្នុង Environment Variables របស់ Render")
+    genai.configure(api_key=api_key)
+    return genai.GenerativeModel("gemini-1.5-flash")
 
 
 def format_srt_time(seconds):
@@ -56,7 +64,7 @@ def parse_srt_text(srt_content):
 
 
 def translate_in_batches(segments_data, batch_size=30):
-    model = genai.GenerativeModel("gemini-1.5-flash")
+    model = get_gemini_model()
     translated_all = []
 
     for i in range(0, len(segments_data), batch_size):
@@ -108,7 +116,7 @@ def step1_transcribe_and_translate(video_path):
         )
 
         with open(audio_extracted, "rb") as file:
-            transcription = groq_client.audio.transcriptions.create(
+            transcription = get_groq_client().audio.transcriptions.create(
                 file=(audio_extracted, file.read()),
                 model="whisper-large-v3",
                 response_format="verbose_json",
