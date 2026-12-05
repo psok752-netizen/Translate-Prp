@@ -10,7 +10,6 @@ import gradio as gr
 from groq import Groq
 import google.generativeai as genai
 import edge_tts
-from pydub import AudioSegment
 
 
 def get_groq_client():
@@ -95,6 +94,24 @@ def translate_in_batches(segments_data, batch_size=30):
     return translated_all
 
 
+def get_audio_duration_ms(file_path):
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            file_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    duration_ms = float(result.stdout.strip()) * 1000
+    if duration_ms <= 0:
+        raise ValueError(f"មិនអាចវាស់ប្រវែងសម្លេងបាន៖ {file_path}")
+    return duration_ms
+
+
 def step1_transcribe_and_translate(video_path):
     if not video_path:
         return "⚠️ សូម Upload វីដេអូជាមុនសិន!"
@@ -108,7 +125,7 @@ def step1_transcribe_and_translate(video_path):
         subprocess.run(
             [
                 "ffmpeg", "-y", "-i", video_path,
-                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", audio_extracted,
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "24k", audio_extracted,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
@@ -127,7 +144,7 @@ def step1_transcribe_and_translate(video_path):
             for i, s in enumerate(transcription.segments)
         ]
 
-        translated_segments = translate_in_batches(segments_data, batch_size=30)
+        translated_segments = translate_in_batches(segments_data, batch_size=35)
 
         srt_lines = []
         for i, seg in enumerate(translated_segments):
@@ -146,53 +163,144 @@ def step1_transcribe_and_translate(video_path):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-async def generate_segment_voice(text, output_path, voice, rate_str):
-    communicate = edge_tts.Communicate(text, voice, rate=rate_str)
-    await communicate.save(output_path)
+async def generate_one_clip(idx, seg, voice_name, rate_str, work_dir, semaphore):
+    khmer_text = seg["text"]
+    if not khmer_text:
+        return None
+
+    async with semaphore:
+        raw_file = os.path.join(work_dir, f"raw_{idx}.mp3")
+        final_clip = os.path.join(work_dir, f"clip_{idx}.mp3")
+
+        communicate = edge_tts.Communicate(khmer_text, voice_name, rate=rate_str)
+        await communicate.save(raw_file)
+
+        if not os.path.exists(raw_file):
+            raise RuntimeError(f"Edge TTS មិនបានបង្កើតសំឡេងសម្រាប់ឃ្លាទី {idx + 1}")
+
+        target_duration_ms = max(seg["end_ms"] - seg["start_ms"], 500)
+        clip_duration_ms = get_audio_duration_ms(raw_file)
+
+        if clip_duration_ms > target_duration_ms:
+            speed_ratio = min(clip_duration_ms / target_duration_ms, 1.45)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", raw_file,
+                    "-filter:a", f"atempo={speed_ratio:.2f}",
+                    "-ar", "24000", "-ac", "1", final_clip,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        else:
+            os.replace(raw_file, final_clip)
+
+        if not os.path.exists(final_clip):
+            raise RuntimeError(f"មិនអាចបង្កើត clip សម្រាប់ឃ្លាទី {idx + 1}")
+        return {
+            "idx": idx,
+            "start_ms": seg["start_ms"],
+            "file": final_clip,
+        }
 
 
-async def build_dubbed_audio(segments, voice_name, base_speed_percent, work_dir):
-    combined_audio = AudioSegment.silent(duration=0)
+async def generate_all_clips_parallel(segments, voice_name, base_speed_percent, work_dir):
+    semaphore = asyncio.Semaphore(10)
     rate_str = f"{base_speed_percent:+d}%"
+    tasks = [
+        generate_one_clip(i, seg, voice_name, rate_str, work_dir, semaphore)
+        for i, seg in enumerate(segments)
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    for i, seg in enumerate(segments):
-        start_ms = seg["start_ms"]
-        end_ms = seg["end_ms"]
-        target_duration_ms = max(end_ms - start_ms, 500)
-        khmer_text = seg["text"]
+    failures = [result for result in results if isinstance(result, Exception)]
+    if failures:
+        raise RuntimeError(f"បង្កើតសំឡេងមិនបាន៖ {failures[0]}") from failures[0]
 
-        if not khmer_text:
-            continue
+    return [result for result in results if result is not None]
 
-        seg_file = os.path.join(work_dir, f"seg_{i}.mp3")
-        await generate_segment_voice(khmer_text, seg_file, voice_name, rate_str)
 
-        if os.path.exists(seg_file):
-            voice_clip = AudioSegment.from_mp3(seg_file)
-            clip_duration = len(voice_clip)
+def merge_clips_with_ffmpeg_low_ram(clips, output_audio_path, work_dir):
+    if not clips:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi",
+                "-i", "anullsrc=r=24000:cl=mono",
+                "-t", "1", "-c:a", "libmp3lame", "-b:a", "96k",
+                output_audio_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return
 
-            if clip_duration > target_duration_ms:
-                speed_ratio = min(clip_duration / target_duration_ms, 1.45)
-                adjusted_file = os.path.join(work_dir, f"adj_{i}.mp3")
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-i", seg_file,
-                        "-filter:a", f"atempo={speed_ratio:.2f}",
-                        adjusted_file,
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if os.path.exists(adjusted_file):
-                    voice_clip = AudioSegment.from_mp3(adjusted_file)
+    chunk_size = 40
+    chunk_files = []
 
-            current_len = len(combined_audio)
-            if start_ms > current_len:
-                combined_audio += AudioSegment.silent(duration=start_ms - current_len)
+    for chunk_start in range(0, len(clips), chunk_size):
+        chunk = clips[chunk_start:chunk_start + chunk_size]
+        chunk_out = os.path.join(work_dir, f"chunk_{chunk_start}.wav")
+        cmd = ["ffmpeg", "-y"]
+        filter_parts = []
+        mix_inputs = []
 
-            combined_audio += voice_clip
+        for i, item in enumerate(chunk):
+            cmd.extend(["-i", item["file"]])
+            delay = int(item["start_ms"])
+            filter_parts.append(f"[{i}:a]adelay={delay}|{delay}[a{i}]")
+            mix_inputs.append(f"[a{i}]")
 
-    return combined_audio
+        filter_complex = (
+            ";".join(filter_parts)
+            + f";{''.join(mix_inputs)}"
+            + f"amix=inputs={len(chunk)}:duration=longest:normalize=0[out]"
+        )
+        cmd.extend(
+            [
+                "-filter_complex", filter_complex,
+                "-map", "[out]",
+                "-ar", "24000", "-ac", "1",
+                chunk_out,
+            ]
+        )
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        chunk_files.append(chunk_out)
+
+    if len(chunk_files) == 1:
+        merge_cmd = ["ffmpeg", "-y", "-i", chunk_files[0]]
+        merge_filter = None
+    else:
+        merge_cmd = ["ffmpeg", "-y"]
+        for chunk_file in chunk_files:
+            merge_cmd.extend(["-i", chunk_file])
+        mix_inputs = "".join(f"[{i}:a]" for i in range(len(chunk_files)))
+        merge_filter = (
+            f"{mix_inputs}amix=inputs={len(chunk_files)}:"
+            "duration=longest:normalize=0[final]"
+        )
+
+    if merge_filter:
+        merge_cmd.extend(["-filter_complex", merge_filter, "-map", "[final]"])
+    merge_cmd.extend(
+        [
+            "-ar", "24000", "-ac", "1",
+            "-c:a", "libmp3lame", "-b:a", "96k",
+            output_audio_path,
+        ]
+    )
+    subprocess.run(
+        merge_cmd,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
 
 
 def step2_render_video(video_path, srt_text, voice_choice, base_speed, orig_vol, burn_subtitles):
@@ -212,14 +320,6 @@ def step2_render_video(video_path, srt_text, voice_choice, base_speed, orig_vol,
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs("outputs", exist_ok=True)
 
-    for old_f in os.listdir("outputs"):
-        old_p = os.path.join("outputs", old_f)
-        try:
-            if os.path.isfile(old_p):
-                os.remove(old_p)
-        except Exception:
-            pass
-
     khmer_audio_path = os.path.join(work_dir, "khmer_dubbed.mp3")
     temp_srt_path = os.path.join(work_dir, "subtitles.srt")
     final_srt_out = os.path.join("outputs", f"khmer_sub_{job_id}.srt")
@@ -234,21 +334,23 @@ def step2_render_video(video_path, srt_text, voice_choice, base_speed, orig_vol,
         if not segments:
             raise ValueError("អត្ថបទ SRT មិនមាន block ឃ្លាត្រឹមត្រូវទេ")
 
-        final_audio = asyncio.run(
-            build_dubbed_audio(segments, selected_voice, int(base_speed), work_dir)
+        clips = asyncio.run(
+            generate_all_clips_parallel(
+                segments, selected_voice, int(base_speed), work_dir
+            )
         )
-        final_audio.export(khmer_audio_path, format="mp3")
+        merge_clips_with_ffmpeg_low_ram(clips, khmer_audio_path, work_dir)
 
         orig_volume_float = orig_vol / 100.0
         if orig_volume_float > 0:
             audio_filter = (
                 f"[0:a]volume={orig_volume_float:.2f}[orig];"
-                "[1:a]volume=1.0[dub];"
+                "[1:a]volume=1.2[dub];"
                 "[orig][dub]amix=inputs=2:duration=first:"
                 "dropout_transition=2[aout]"
             )
         else:
-            audio_filter = "[1:a]volume=1.0[aout]"
+            audio_filter = "[1:a]volume=1.2[aout]"
 
         if burn_subtitles:
             srt_escaped = temp_srt_path.replace("\\", "/")
@@ -259,7 +361,8 @@ def step2_render_video(video_path, srt_text, voice_choice, base_speed, orig_vol,
                     "force_style='FontName=Noto Sans Khmer,FontSize=18,"
                     "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'"
                 ),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
+                "-threads", "1",
             ]
         else:
             video_args = ["-c:v", "copy"]
@@ -272,7 +375,7 @@ def step2_render_video(video_path, srt_text, voice_choice, base_speed, orig_vol,
             "-map", "0:v:0",
             "-map", "[aout]",
             *video_args,
-            "-c:a", "aac", "-b:a", "128k",
+            "-c:a", "aac", "-b:a", "96k",
             "-shortest", final_video_out,
         ]
 
@@ -369,5 +472,4 @@ with gr.Blocks(title="កម្មវិធីបកប្រែវីដេអ�
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))
-    demo.launch(server_name="0.0.0.0", server_port=port)
-
+    demo.queue().launch(server_name="0.0.0.0", server_port=port)
