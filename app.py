@@ -25,7 +25,7 @@ def get_gemini_model():
     if not api_key:
         raise RuntimeError("សូមកំណត់ GEMINI_API_KEY នៅក្នុង Environment Variables របស់ Render")
     genai.configure(api_key=api_key)
-    return genai.GenerativeModel("gemini-1.5-flash")
+    return genai.GenerativeModel("gemini-3.8-flash")
 
 
 def format_srt_time(seconds):
