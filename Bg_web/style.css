@@ -1,0 +1,9 @@
+/* Letterboxed 1920x1080 stage on pure black, aspect ratio preserved (same as the pygame window) */
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#000;overflow:hidden}
+#stage{display:block;position:fixed;inset:0;width:100vw;height:100vh;object-fit:contain;background:#000}
+/* pygame hides the mouse in fullscreen */
+:fullscreen #stage{cursor:none}
+#loading{position:fixed;left:18px;top:14px;color:rgb(190,210,255);
+  font:18px Consolas,"Lucida Console","Courier New","DejaVu Sans Mono",Menlo,"Liberation Mono",monospace}
+#loading.hidden{display:none}

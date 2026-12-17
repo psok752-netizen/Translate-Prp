@@ -1,0 +1,6 @@
+ffmpeg
+libass9
+libharfbuzz0b
+fontconfig
+fonts-noto-core
+fonts-khmeros
